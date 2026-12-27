@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Okinawa_tilt-54 (GitHub Pages audio fix)</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: sans-serif; display: flex; flex-direction: column; align-items: center;
+      justify-content: center; min-height: 100vh; margin: 0; padding: 14px;
+      background: #162432; color: #fff; text-align: center; user-select: none;
+    }
+    .guide {
+      width: 100%; max-width: 360px; margin-bottom: 6px; padding: 8px 12px;
+      font-size: .82rem; line-height: 1.5; color: #dfe6e9;
+      background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.1); border-radius: 12px;
+    }
+    #board {
+      width: 100%; max-width: 360px; aspect-ratio: 360 / 340; height: auto; margin: 6px 0 12px;
+      border-radius: 16px; background: rgba(0,0,0,.25); border: 1px solid rgba(255,255,255,.08);
+      touch-action: none; cursor: pointer;
+    }
+    .panel {
+      width: 100%; max-width: 360px; padding: 12px 14px; margin-bottom: 12px;
+      background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.14); border-radius: 16px;
+    }
+    .row + .row { margin-top: 10px; padding-top: 9px; border-top: 1px solid rgba(255,255,255,.08); }
+    .row-head { display: flex; justify-content: space-between; font-size: .82rem; margin-bottom: 6px; }
+    .row-title { font-weight: bold; color: #ffeaa7; }
+    .row-val, #debug { color: #81ecec; font-variant-numeric: tabular-nums; }
+    .bar {
+      position: relative; width: 100%; height: 32px; border-radius: 10px; overflow: hidden;
+      background: rgba(0,0,0,.35); border: 1px solid rgba(255,255,255,.12);
+      cursor: ew-resize; touch-action: none;
+    }
+    .bar-fill { position: relative; height: 100%; }
+    .bar-fill::after {
+      content: ''; position: absolute; right: 0; top: 0; width: 4px; height: 100%;
+      background: #fff; box-shadow: 0 0 8px #fff;
+    }
+    .hint { margin-top: 8px; font-size: .78rem; color: #dfe6e9; font-variant-numeric: tabular-nums; }
+    #status { font-size: .86rem; color: #b2bec3; }
+    #debug { margin-top: 8px; font-size: .78rem; }
+  </style>
+</head>
+<body>
+  <div class="guide">
+    画面に触れると開始。傾けて釘に当て、指を右回りで加速・左回りで減速（1回転で2倍）。
+  </div>
+  <canvas id="board" width="360" height="340"></canvas>
+  <div class="panel">
+    <div id="formant-rows"></div>
+    <div class="hint" id="vowel-hint"></div>
+  </div>
+  <div id="status">画面に触れてセンサーと音を有効化してください</div>
+  <div id="debug">hit: -- / tilt: 0°, 0° / audio: --</div>
+
+  <script>
+    // --- 設定 ---
+    const W = 360, H = 340, C = { x: W / 2, y: H / 2 };
+    const RAY_LEN = Math.hypot(W, H);
+    const CFG = {
+      ballR: 28, pegR: 10, polyR: 78, arenaR: 146,
+      gravity: 1.15, friction: 1.0, bounce: 0.85,
+      wallBoost: 1.5, pegBoost: 1.0, spinPerTurn: 2.0,
+      maxSpd: 18, substeps: 2, cooldown: 150, wallFreq: 65.41,
+      revSend: 0.3, revWet: 0.45, dlyWet: 0.16, dlyFb: 0.25,
+    };
+    const NOTES = [
+      { note: 'ド', freq: 130.81 }, { note: 'ミ', freq: 164.81 }, { note: 'ファ', freq: 174.61 },
+      { note: 'ソ', freq: 196.00 }, { note: 'シ', freq: 246.94 },
+    ];
+    const FORMANTS = [
+      { key: 'f1', label: 'F1（第1フォルマント）', min: 250,  max: 900,  val: 500,  q: 5.5, gain: 1.0,  grad: 'linear-gradient(90deg,#00b894,#55efc4)' },
+      { key: 'f2', label: 'F2（第2フォルマント）', min: 600,  max: 2600, val: 1400, q: 7.0, gain: 0.65, grad: 'linear-gradient(90deg,#fdcb6e,#ffeaa7)' },
+      { key: 'f3', label: 'F3（第3フォルマント）', min: 1800, max: 3800, val: 2800, q: 8.5, gain: 0.32, grad: 'linear-gradient(90deg,#0984e3,#74b9ff 60%,#a29bfe)' },
+    ];
+
+    const el = {
+      canvas: document.getElementById('board'),
+      rows: document.getElementById('formant-rows'),
+      hint: document.getElementById('vowel-hint'),
+      status: document.getElementById('status'),
+      debug: document.getElementById('debug'),
+    };
+    const ctx = el.canvas.getContext('2d');
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    let lastHitText = '--';
+    const updateDebug = () => {
+      const aState = audioCtx ? audioCtx.state : 'none';
+      el.debug.textContent = `hit: ${lastHitText} / tilt: ${Math.round(beta)}°, ${Math.round(gamma)}° / audio: ${aState}`;
+    };
+    const setDebug = msg => { lastHitText = msg; updateDebug(); };
+
+    // --- ジオメトリ ---
+    const pentagon = (cx, cy, r) => Array.from({ length: 5 }, (_, i) => {
+      const a = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+      return { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+    });
+    const WALLS = pentagon(C.x, C.y, CFG.arenaR);
+    const PEGS = NOTES.map((n, i) => {
+      const p = pentagon(C.x, C.y, CFG.polyR)[(i * 2) % 5];
+      return { ...p, ...n, flash: 0, lastHit: 0 };
+    });
+    const randomStart = () => {
+      const maxR = Math.max(12, CFG.arenaR * Math.cos(Math.PI / 5) - CFG.ballR - 4);
+      for (let i = 0; i < 100; i++) {
+        const a = Math.random() * Math.PI * 2, d = Math.sqrt(Math.random()) * maxR;
+        const x = C.x + Math.cos(a) * d, y = C.y + Math.sin(a) * d;
+        if (!PEGS.some(p => Math.hypot(x - p.x, y - p.y) < CFG.ballR + CFG.pegR + 2)) return { x, y };
+      }
+      return { ...C };
+    };
+
+    // --- 状態 ---
+    const HOME = randomStart();
+    const ball = { ...HOME, vx: 0, vy: 0 };
+    const ray = { active: false, x: C.x, y: C.y, alpha: 0 };
+    let dpr = 1, beta = 0, gamma = 0, lastWall = 0;
+    let wallFlash = 0, boostFlash = 0, brakeFlash = 0;
+    let audioCtx, masterGain, reverbSend, audioUnlocked = false;
+    let started = false, sensorsOn = false, gotSensor = false, watchTimer = null, permissionPending = false;
+
+    const kickBallIfStopped = (speed = 2.6) => {
+      if (Math.hypot(ball.vx, ball.vy) > 0.15) return;
+      const a = Math.random() * Math.PI * 2;
+      ball.vx = Math.cos(a) * speed;
+      ball.vy = Math.sin(a) * speed;
+    };
+
+    const resize = () => {
+      dpr = Math.min(window.devicePixelRatio || 1, 3);
+      el.canvas.width = Math.round(W * dpr);
+      el.canvas.height = Math.round(H * dpr);
+    };
+    resize();
+    window.addEventListener('resize', resize);
+
+    // --- UI ---
+    const syncBars = () => {
+      FORMANTS.forEach(f => {
+        f.val = clamp(f.val, f.min, f.max);
+        document.getElementById(`${f.key}-fill`).style.width = `${(((f.val - f.min) / (f.max - f.min)) * 100).toFixed(1)}%`;
+        document.getElementById(`${f.key}-val`).textContent = `${Math.round(f.val)} Hz`;
+      });
+      const [f1, f2, f3] = FORMANTS, ratio = f2.val / f1.val;
+      const vowel = ratio >= 3.6 ? 'い・え寄り' : ratio < 2.3 ? 'う・お寄り' : 'あ・え中間';
+      const edge = f3.val >= 3200 ? '・輪郭くっきり' : f3.val <= 2300 ? '・落ち着き' : '';
+      el.hint.textContent = `F2/F1: ${ratio.toFixed(2)}x ・ 母音感：${vowel}${edge}`;
+    };
+
+    const initUI = () => {
+      el.rows.innerHTML = FORMANTS.map(f => `
+        <div class="row">
+          <div class="row-head"><span class="row-title">${f.label}</span><span class="row-val" id="${f.key}-val"></span></div>
+          <div class="bar" data-key="${f.key}"><div class="bar-fill" id="${f.key}-fill" style="background:${f.grad}"></div></div>
+        </div>`).join('');
+
+      el.rows.querySelectorAll('.bar').forEach(bar => {
+        const f = FORMANTS.find(x => x.key === bar.dataset.key);
+        let drag = false;
+        const setX = x => {
+          const r = bar.getBoundingClientRect();
+          f.val = f.min + clamp((x - r.left) / r.width, 0, 1) * (f.max - f.min);
+          syncBars();
+        };
+        bar.addEventListener('pointerdown', e => { autoStart(); drag = true; try { bar.setPointerCapture(e.pointerId); } catch (_) {} setX(e.clientX); });
+        bar.addEventListener('pointermove', e => drag && setX(e.clientX));
+        bar.addEventListener('pointerup', () => { drag = false; });
+        bar.addEventListener('pointercancel', () => { drag = false; });
+      });
+      syncBars();
+    };
+
+    // --- オーディオ（GitHub Pages / iOS Safari 対策） ---
+    const unlockAudioBuffer = () => {
+      if (!audioCtx) return;
+      try {
+        const buf = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        src.start(0);
+        audioUnlocked = true;
+      } catch (_) {}
+    };
+
+    const ensureAudio = () => {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        audioCtx = new AC();
+        const comp = audioCtx.createDynamicsCompressor();
+        comp.threshold.value = -14; comp.ratio.value = 6;
+        masterGain = audioCtx.createGain(); masterGain.gain.value = 0.95;
+        masterGain.connect(comp).connect(audioCtx.destination);
+
+        reverbSend = audioCtx.createGain(); reverbSend.gain.value = CFG.revSend;
+        const len = Math.floor(audioCtx.sampleRate * 1.8);
+        const buf = audioCtx.createBuffer(2, len, audioCtx.sampleRate);
+        for (let c = 0; c < 2; c++) {
+          const ch = buf.getChannelData(c);
+          for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2);
+        }
+        const conv = audioCtx.createConvolver(); conv.buffer = buf;
+        const rWet = audioCtx.createGain(); rWet.gain.value = CFG.revWet;
+        reverbSend.connect(conv).connect(rWet).connect(masterGain);
+
+        const dly = audioCtx.createDelay(1); dly.delayTime.value = 0.24;
+        const fb = audioCtx.createGain(); fb.gain.value = CFG.dlyFb;
+        const lp = audioCtx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1200;
+        const dWet = audioCtx.createGain(); dWet.gain.value = CFG.dlyWet;
+        reverbSend.connect(dly).connect(lp).connect(masterGain);
+        lp.connect(fb).connect(dly); lp.connect(dWet).connect(masterGain);
+      }
+      if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
+        audioCtx.resume().then(updateDebug).catch(() => {});
+      }
+      if (!audioUnlocked) unlockAudioBuffer();
+      updateDebug();
+    };
+
+    const playNote = (freq, label, impact) => {
+      ensureAudio();
+      if (!audioCtx || audioCtx.state !== 'running') {
+        updateDebug();
+        return;
+      }
+      const k = Math.pow(clamp((impact - 1) / 10, 0, 1), 1.7), now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator(); osc.type = 'sawtooth'; osc.frequency.setValueAtTime(freq, now);
+      const mix = audioCtx.createGain();
+      mix.gain.setValueAtTime(0.0005, now);
+      mix.gain.linearRampToValueAtTime(0.08 + k * 0.88, now + 0.012);
+      mix.gain.exponentialRampToValueAtTime(0.0005, now + 3.0);
+
+      const mul = [0.9 + k * 0.2, 0.92 + k * 0.16, 0.95 + k * 0.1];
+      FORMANTS.forEach((f, i) => {
+        const bp = audioCtx.createBiquadFilter(); bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(clamp(f.val * mul[i], f.min, f.max), now);
+        bp.Q.setValueAtTime(f.q, now);
+        const g = audioCtx.createGain(); g.gain.setValueAtTime(i === 2 ? f.gain + k * 0.25 : f.gain, now);
+        osc.connect(bp).connect(g).connect(mix);
+      });
+      mix.connect(masterGain); mix.connect(reverbSend);
+      osc.start(now); osc.stop(now + 3.02);
+      setDebug(`${label} (${freq.toFixed(1)}Hz)`);
+    };
+
+    // --- 物理 ---
+    const capSpeed = () => {
+      const spd = Math.hypot(ball.vx, ball.vy);
+      if (spd > CFG.maxSpd) { const s = CFG.maxSpd / spd; ball.vx *= s; ball.vy *= s; }
+    };
+
+    const collideSegment = (a, b, mult, now, onHit) => {
+      const abx = b.x - a.x, aby = b.y - a.y;
+      const t = clamp(((ball.x - a.x) * abx + (ball.y - a.y) * aby) / (abx * abx + aby * aby), 0, 1);
+      const dx = ball.x - (a.x + t * abx), dy = ball.y - (a.y + t * aby), d = Math.hypot(dx, dy);
+      if (d >= CFG.ballR || d <= 0.0001) return false;
+      const nx = dx / d, ny = dy / d;
+      ball.x += nx * (CFG.ballR - d); ball.y += ny * (CFG.ballR - d);
+      const vn = ball.vx * nx + ball.vy * ny;
+      if (vn >= 0) return false;
+      ball.vx = (ball.vx - (1 + CFG.bounce) * vn * nx) * mult;
+      ball.vy = (ball.vy - (1 + CFG.bounce) * vn * ny) * mult;
+      capSpeed();
+      onHit(now, Math.abs(vn));
+      return true;
+    };
+
+    const stepPhysics = now => {
+      wallFlash = Math.max(0, wallFlash - 0.05);
+      boostFlash = Math.max(0, boostFlash - 0.08);
+      brakeFlash = Math.max(0, brakeFlash - 0.08);
+      ray.alpha = ray.active ? Math.min(1, ray.alpha + 0.18) : Math.max(0, ray.alpha - 0.06);
+      PEGS.forEach(p => { p.flash = Math.max(0, p.flash - 0.04); });
+
+      ball.vx += clamp(gamma, -45, 45) * 0.018 * CFG.gravity;
+      ball.vy += clamp(beta, -45, 45) * 0.018 * CFG.gravity;
+
+      const fr = Math.pow(CFG.friction, 1 / CFG.substeps);
+      for (let s = 0; s < CFG.substeps; s++) {
+        ball.vx *= fr; ball.vy *= fr; capSpeed();
+        ball.x += ball.vx / CFG.substeps; ball.y += ball.vy / CFG.substeps;
+
+        for (let i = 0; i < 5; i++) {
+          collideSegment(WALLS[i], WALLS[(i + 1) % 5], CFG.wallBoost, now, (t, imp) => {
+            wallFlash = 1;
+            if (t - lastWall > CFG.cooldown) { lastWall = t; playNote(CFG.wallFreq, '壁:ド↓', imp); }
+          });
+        }
+        for (const p of PEGS) {
+          const verts = pentagon(p.x, p.y, CFG.pegR);
+          for (let i = 0; i < 5; i++) {
+            if (collideSegment(verts[i], verts[(i + 1) % 5], CFG.pegBoost, now, (t, imp) => {
+              p.flash = 1;
+              if (t - p.lastHit > CFG.cooldown) { p.lastHit = t; playNote(p.freq, p.note, imp); }
+            })) break;
+          }
+        }
+      }
+
+      if (!Number.isFinite(ball.x) || !Number.isFinite(ball.y) || Math.hypot(ball.x - C.x, ball.y - C.y) > CFG.arenaR * 1.45) {
+        ball.x = HOME.x; ball.y = HOME.y; ball.vx = ball.vy = 0;
+        kickBallIfStopped();
+      }
+    };
+
+    // --- 描画 ---
+    const tracePoly = verts => {
+      ctx.beginPath();
+      verts.forEach((v, i) => (i ? ctx.lineTo(v.x, v.y) : ctx.moveTo(v.x, v.y)));
+      ctx.closePath();
+    };
+
+    const drawRay = now => {
+      if (ray.alpha <= 0.01) return;
+      const dx = ray.x - C.x, dy = ray.y - C.y, len = Math.hypot(dx, dy);
+      if (len < 2) return;
+      const ex = C.x + (dx / len) * RAY_LEN, ey = C.y + (dy / len) * RAY_LEN;
+      const a = ray.alpha * (0.88 + 0.12 * Math.sin(now * 0.012)) * 0.55;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineCap = 'round';
+
+      const grad = ctx.createLinearGradient(C.x, C.y, ex, ey);
+      grad.addColorStop(0, `rgba(255,255,255,${0.7 * a})`);
+      grad.addColorStop(0.35, `rgba(129,236,236,${0.45 * a})`);
+      grad.addColorStop(1, `rgba(255,234,167,${0.15 * a})`);
+
+      ctx.beginPath(); ctx.moveTo(C.x, C.y); ctx.lineTo(ex, ey);
+      ctx.strokeStyle = grad; ctx.lineWidth = 14 * ray.alpha; ctx.stroke();
+
+      ctx.beginPath(); ctx.moveTo(C.x, C.y); ctx.lineTo(ex, ey);
+      ctx.strokeStyle = `rgba(255,255,255,${0.55 * a})`; ctx.lineWidth = 2.5 * ray.alpha; ctx.stroke();
+
+      const flare = ctx.createRadialGradient(ray.x, ray.y, 1, ray.x, ray.y, 20 * ray.alpha);
+      flare.addColorStop(0, `rgba(255,255,255,${0.65 * a})`);
+      flare.addColorStop(0.4, `rgba(85,239,196,${0.3 * a})`);
+      flare.addColorStop(1, 'rgba(85,239,196,0)');
+      ctx.beginPath(); ctx.arc(ray.x, ray.y, 20 * ray.alpha, 0, Math.PI * 2);
+      ctx.fillStyle = flare; ctx.fill();
+      ctx.restore();
+    };
+
+    const draw = now => {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      const shades = ['rgba(255,255,255,.055)', 'rgba(0,0,0,.22)', 'rgba(0,0,0,.36)', 'rgba(0,0,0,.30)', 'rgba(255,255,255,.025)'];
+      WALLS.forEach((a, i) => {
+        const b = WALLS[(i + 1) % 5];
+        ctx.beginPath(); ctx.moveTo(C.x, C.y); ctx.lineTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.closePath();
+        ctx.fillStyle = shades[i]; ctx.fill();
+      });
+      if (boostFlash > 0) { tracePoly(WALLS); ctx.fillStyle = `rgba(255,71,87,${0.22 * boostFlash})`; ctx.fill(); }
+      if (brakeFlash > 0) { tracePoly(WALLS); ctx.fillStyle = `rgba(255,107,129,${0.22 * brakeFlash})`; ctx.fill(); }
+
+      ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.lineWidth = 1.2;
+      WALLS.forEach(v => { ctx.beginPath(); ctx.moveTo(C.x, C.y); ctx.lineTo(v.x, v.y); ctx.stroke(); });
+
+      drawRay(now);
+
+      tracePoly(WALLS);
+      ctx.strokeStyle = wallFlash > 0.1 ? `rgba(255,71,87,${0.4 + 0.6 * wallFlash})` : 'rgba(255,255,255,.38)';
+      ctx.lineWidth = 3 + 2.5 * wallFlash; ctx.stroke();
+
+      tracePoly(PEGS);
+      ctx.strokeStyle = 'rgba(255,234,167,.22)'; ctx.lineWidth = 1.5; ctx.stroke();
+
+      PEGS.forEach(p => {
+        if (p.flash > 0) { tracePoly(pentagon(p.x, p.y, CFG.pegR + 14 * p.flash)); ctx.fillStyle = `rgba(255,234,167,${0.45 * p.flash})`; ctx.fill(); }
+        tracePoly(pentagon(p.x, p.y, CFG.pegR));
+        ctx.fillStyle = p.flash > 0.2 ? '#ffeaa7' : '#74b9ff'; ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText(p.note, p.x, p.y + CFG.pegR + 14);
+      });
+
+      const g = ctx.createRadialGradient(ball.x - CFG.ballR * 0.35, ball.y - CFG.ballR * 0.35, 2, ball.x, ball.y, CFG.ballR);
+      g.addColorStop(0, '#fff'); g.addColorStop(0.45, '#55efc4'); g.addColorStop(1, '#00897b');
+      ctx.beginPath(); ctx.arc(ball.x, ball.y, CFG.ballR, 0, Math.PI * 2); ctx.fillStyle = g; ctx.fill();
+    };
+
+    const loop = now => { stepPhysics(now); draw(now); requestAnimationFrame(loop); };
+
+    // --- センサー & 自動スタート ---
+    const onOrient = e => {
+      if (e.beta === null && e.gamma === null) return;
+      gotSensor = true; clearTimeout(watchTimer);
+      beta = e.beta ?? 0; gamma = e.gamma ?? 0;
+    };
+    const enableSensors = () => {
+      if (sensorsOn) return;
+      sensorsOn = true;
+      window.addEventListener('deviceorientation', onOrient, true);
+      if ('ondeviceorientationabsolute' in window) window.addEventListener('deviceorientationabsolute', onOrient, true);
+      el.status.textContent = '稼働中！傾けて釘に当て、右回り加速・左回り減速';
+      watchTimer = setTimeout(() => {
+        if (!gotSensor) {
+          el.status.textContent = 'センサー未検出（慣性モードで動作中）';
+          kickBallIfStopped(3.2);
+        }
+      }, 2500);
+    };
+    const autoStart = () => {
+      ensureAudio();
+      kickBallIfStopped();
+      if (started || permissionPending) return;
+      const req = window.DeviceOrientationEvent?.requestPermission;
+      if (typeof req === 'function') {
+        permissionPending = true;
+        req.call(DeviceOrientationEvent)
+          .then(res => {
+            permissionPending = false;
+            started = true;
+            if (res === 'granted') enableSensors();
+            else el.status.textContent = 'センサー拒否（慣性モードで動作中）';
+            ensureAudio();
+          })
+          .catch(err => {
+            permissionPending = false;
+            el.status.textContent = 'エラー: ' + err.message;
+          });
+      } else {
+        started = true;
+        enableSensors();
+      }
+    };
+
+    // --- 入力（回転/光芒） ---
+    let pid = null, lastAng = 0, spin = 0;
+    const toLocal = e => {
+      const r = el.canvas.getBoundingClientRect();
+      return { x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H };
+    };
+    el.canvas.addEventListener('pointerdown', e => {
+      autoStart();
+      if (pid !== null) return;
+      pid = e.pointerId; try { el.canvas.setPointerCapture(pid); } catch (_) {}
+      const p = toLocal(e);
+      ray.active = true; ray.x = p.x; ray.y = p.y;
+      lastAng = Math.atan2(p.y - C.y, p.x - C.x);
+      spin = 0;
+    });
+    el.canvas.addEventListener('pointermove', e => {
+      if (e.pointerId !== pid) return;
+      const p = toLocal(e);
+      ray.x = p.x; ray.y = p.y;
+      const dx = p.x - C.x, dy = p.y - C.y;
+      if (Math.hypot(dx, dy) < 12) return;
+      const ang = Math.atan2(dy, dx);
+      let d = ang - lastAng;
+      if (d > Math.PI) d -= Math.PI * 2;
+      if (d < -Math.PI) d += Math.PI * 2;
+      lastAng = ang; spin += d;
+
+      kickBallIfStopped(2.2);
+      const s = Math.pow(CFG.spinPerTurn, d / (Math.PI * 2));
+      ball.vx *= s; ball.vy *= s; capSpeed();
+      if (d > 0.002) boostFlash = Math.min(1, boostFlash + 0.25);
+      else if (d < -0.002) brakeFlash = Math.min(1, brakeFlash + 0.25);
+      const turns = spin / (Math.PI * 2);
+      setDebug(`${d >= 0 ? 'CW加速' : 'CCW減速'} (${turns >= 0 ? '+' : ''}${turns.toFixed(2)}回転)`);
+    });
+    const endPtr = e => {
+      if (e.pointerId !== pid) return;
+      pid = null;
+      ray.active = false;
+      ensureAudio();
+    };
+    el.canvas.addEventListener('pointerup', endPtr);
+    el.canvas.addEventListener('pointercancel', endPtr);
+
+    // --- 起動 ---
+    initUI();
+    updateDebug();
+    requestAnimationFrame(loop);
+    window.addEventListener('pointerdown', autoStart, { passive: true });
+    window.addEventListener('touchstart', ensureAudio, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
+        audioCtx.resume().then(updateDebug).catch(() => {});
+      }
+      updateDebug();
+    });
+  </script>
+</body>
+</html>
